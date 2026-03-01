@@ -216,7 +216,7 @@ def draw_gauge(temp: float) -> Image.Image:
     temp_bbox = draw.textbbox((LCD_CENTER, LCD_CENTER - 15), temp_str,
                               font=font_big, anchor="mm")
     # Degree sign: align top with number top, slight gap to the right
-    font_deg = _find_font(FONT_PATHS_LIGHT, 50)
+    font_deg = _find_font(FONT_PATHS_BOLD, 90)
     draw.text((temp_bbox[2] - 2, temp_bbox[1]), "\u00b0",
               fill=TEXT_COLOR, font=font_deg, anchor="lt")
     draw.text((LCD_CENTER, LCD_CENTER + 65), "celsius",

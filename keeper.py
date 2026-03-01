@@ -334,6 +334,7 @@ class KrakenKeeper:
             self.dev.device.clear_enqueued_reports()
             img.save(self._tmp_img, "PNG")
             self.dev.set_screen("lcd", "static", self._tmp_img)
+            log.info("LCD gauge uploaded")
         return self._retry(_do, "lcd upload")
 
     def health_check(self) -> bool:
@@ -396,10 +397,19 @@ def main():
     # pump always 100%
     kraken.set_pump(PUMP_DUTY)
 
+    # Upload LCD gauge immediately after init
+    time.sleep(1)
+    temp = read_cpu_temp()
+    lcd_img = None
+    if temp > 0:
+        lcd_img = draw_gauge(temp)
+        kraken.upload_lcd(lcd_img)
+        last_lcd_temp = temp
+    else:
+        last_lcd_temp = -99
+
     sd_ready()
     log.info("daemon ready — entering main loop")
-
-    last_lcd_temp = -99
     loop_count = 0
     running = True
 
@@ -424,10 +434,13 @@ def main():
             kraken.set_fan(duty)
 
             # --- LCD gauge --------------------------------------------------
+            # Kraken 2023 Elite firmware reverts LCD to default after ~10s,
+            # so re-upload every cycle.  Only re-render when temp changes.
             if abs(temp - last_lcd_temp) >= LCD_MIN_CHANGE:
-                img = draw_gauge(temp)
-                if kraken.upload_lcd(img):
-                    last_lcd_temp = temp
+                lcd_img = draw_gauge(temp)
+                last_lcd_temp = temp
+            if lcd_img is not None:
+                kraken.upload_lcd(lcd_img)
 
             # --- periodic health check --------------------------------------
             loop_count += 1

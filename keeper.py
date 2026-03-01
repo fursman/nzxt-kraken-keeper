@@ -215,8 +215,10 @@ def draw_gauge(temp: float) -> Image.Image:
               fill=TEXT_COLOR, font=font_big, anchor="mm")
     temp_bbox = draw.textbbox((LCD_CENTER, LCD_CENTER - 15), temp_str,
                               font=font_big, anchor="mm")
-    draw.text((temp_bbox[2] + 2, LCD_CENTER - 45), "\u00b0",
-              fill=TEXT_COLOR, font=font_big, anchor="lm")
+    # Degree sign: align top with number top, slight gap to the right
+    font_deg = _find_font(FONT_PATHS_LIGHT, 50)
+    draw.text((temp_bbox[2] - 2, temp_bbox[1]), "\u00b0",
+              fill=TEXT_COLOR, font=font_deg, anchor="lt")
     draw.text((LCD_CENTER, LCD_CENTER + 65), "celsius",
               fill=UNIT_COLOR, font=font_small, anchor="mm")
     draw.text((LCD_CENTER, LCD_CENTER + 100), "CPU",
@@ -260,7 +262,10 @@ class KrakenKeeper:
     def __init__(self):
         self.dev = None
         self._consecutive_failures = 0
-        self._tmp_img = os.path.join(tempfile.gettempdir(), "kraken_gauge.png")
+        # Use install dir for temp image — avoids /tmp permission issues
+        # when running as root via systemd
+        install_dir = os.path.dirname(os.path.abspath(__file__))
+        self._tmp_img = os.path.join(install_dir, ".gauge.png")
 
     # -- connection / init --------------------------------------------------
 
@@ -296,19 +301,21 @@ class KrakenKeeper:
 
     # -- retried device operations ------------------------------------------
 
+    _SENTINEL = object()
+
     def _retry(self, func, label, retries=3, backoff=2.0):
         for attempt in range(1, retries + 1):
             try:
-                result = func()
+                func()
                 self._consecutive_failures = 0
-                return result
+                return True
             except Exception as exc:
                 log.warning("%s attempt %d/%d failed: %s",
                             label, attempt, retries, exc)
                 if attempt < retries:
                     time.sleep(backoff * attempt)
         self._consecutive_failures += 1
-        return None
+        return False
 
     def set_fan(self, duty):
         def _do():
@@ -320,17 +327,19 @@ class KrakenKeeper:
             self.dev.set_fixed_speed("pump", duty, direct_access=True)
         self._retry(_do, f"set pump {duty}%")
 
-    def upload_lcd(self, img: Image.Image):
+    def upload_lcd(self, img: Image.Image) -> bool:
         def _do():
+            # Flush stale USB responses left by set_fixed_speed before
+            # set_screen tries _read_until — critical for Kraken 2023 Elite
+            self.dev.device.clear_enqueued_reports()
             img.save(self._tmp_img, "PNG")
             self.dev.set_screen("lcd", "static", self._tmp_img)
-        self._retry(_do, "lcd upload")
+        return self._retry(_do, "lcd upload")
 
     def health_check(self) -> bool:
         def _do():
-            return self.dev.get_status(direct_access=True)
-        result = self._retry(_do, "health check")
-        return result is not None
+            self.dev.get_status(direct_access=True)
+        return self._retry(_do, "health check")
 
     # -- recovery -----------------------------------------------------------
 
@@ -369,6 +378,8 @@ def main():
         datefmt="%H:%M:%S",
         stream=sys.stdout,
     )
+    # Suppress liquidctl's extremely verbose per-point speed profile logging
+    logging.getLogger("liquidctl").setLevel(logging.WARNING)
 
     _sd_init()
 
@@ -415,8 +426,8 @@ def main():
             # --- LCD gauge --------------------------------------------------
             if abs(temp - last_lcd_temp) >= LCD_MIN_CHANGE:
                 img = draw_gauge(temp)
-                kraken.upload_lcd(img)
-                last_lcd_temp = temp
+                if kraken.upload_lcd(img):
+                    last_lcd_temp = temp
 
             # --- periodic health check --------------------------------------
             loop_count += 1

@@ -1,0 +1,16 @@
+[Unit]
+Description=NZXT Kraken Keeper — fan curve + LCD gauge daemon
+After=multi-user.target
+StartLimitIntervalSec=300
+StartLimitBurst=10
+
+[Service]
+Type=notify
+ExecStart=/usr/bin/python3 /opt/nzxt-kraken-keeper/keeper.py
+Restart=on-failure
+RestartSec=5
+WatchdogSec=120
+Environment=PYTHONUNBUFFERED=1
+
+[Install]
+WantedBy=multi-user.target

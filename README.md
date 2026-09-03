@@ -1,8 +1,43 @@
 # nzxt-kraken-keeper
 
-**A single, bomb-proof Linux daemon for the NZXT Kraken 2023 Elite.**
+**A Linux daemon that keeps the NZXT Kraken 2023 Elite's LCD showing what you told it to.**
 
-Replaces the fragile trio of `liquidctl.service` + `kraken-fan-curve.service` + `kraken-lcd.service` with one unified process that serializes all USB device access, manages fan curves, and drives the LCD display.
+One process owns the USB device: it drives the LCD, applies a fan curve from CPU
+temperature, and recovers on its own when the device misbehaves.
+
+## Is this your problem?
+
+If you run a Kraken with an LCD on Linux, you have probably hit at least one of these:
+
+- The panel **flickers**, or flashes something garbled between frames.
+- It **reverts to NZXT's built-in liquid-temperature screen** every few seconds,
+  or after a while, and will not stay on your image.
+- `liquidctl` prints **`(broken)`** next to the device.
+- Writing the LCD and reading sensors at the same time causes **USB lockups**,
+  `Resource busy`, or the device dropping off the bus until you power-cycle it.
+- The LCD works right after boot and then quietly stops updating.
+
+Those all have the same root cause, and this fixes them. The short version:
+`liquidctl`'s `set_screen()` is built for one-shot CLI use, so using it as a
+video loop costs ~24 USB round trips and a trip through the filesystem **per
+frame**, which loses a race against the firmware's own revert timer. The
+[protocol notes](PROTOCOL.md) explain what the firmware actually wants, and
+[Why not liquidctl's `set_screen()`?](#why-not-liquidctls-set_screen)
+has the measurements.
+
+## What this is and is not
+
+**It does:** drive the LCD reliably, run a CPU-temperature fan curve, survive
+the device disappearing and coming back, and start at boot.
+
+**It does not:** control the RGB ring, replace NZXT CAM, or work on Windows.
+It is a small daemon and a systemd unit, not a desktop application.
+
+It **uses** [liquidctl](https://github.com/liquidctl/liquidctl) for device
+discovery, initialisation and sensor reads — this is not a fork or a
+replacement, and none of it would exist without that project's work. What it
+does differently is talk the LCD protocol directly instead of going through
+`set_screen()` for every frame.
 
 <p align="center">
   <img src="docs/gauge_preview.png" alt="LCD gauge showing CPU temperature" width="320">
@@ -14,20 +49,29 @@ Replaces the fragile trio of `liquidctl.service` + `kraken-fan-curve.service` + 
 
 ## The Problem
 
-The NZXT Kraken 2023 Elite (`1e71:300c`) is marked **"(broken)"** by liquidctl. On Linux, the typical setup uses three separate services that all fight over the same USB HID device:
+The NZXT Kraken 2023 Elite (`1e71:300c`) is marked **"(broken)"** by liquidctl,
+and the device is genuinely fussy: it exposes one USB HID interface, it tolerates
+exactly one thing talking to it, and its firmware reverts the LCD to a built-in
+screen if left alone for about ten seconds.
 
-| Service | Role | Problem |
-|---------|------|---------|
-| `liquidctl.service` | One-shot init + default LCD | Runs at boot only, no recovery |
-| `kraken-fan-curve.service` | Bash loop writing to hwmon | Concurrent USB access with LCD service |
-| `kraken-lcd.service` | Python script calling liquidctl CLI | Concurrent USB access with fan service |
+That combination punishes the obvious design. Wanting a fan curve *and* a live
+LCD naturally leads to two or three cooperating pieces — a service to
+initialise the device, a loop reading temperature and writing fan duty, another
+loop rendering and uploading frames. Each is reasonable alone. Together they
+contend for the one interface, and you get **USB lockups, LCD flicker, blank
+screens, and reversion to the stock screen**, often needing a power-cycle to
+clear, sometimes breaking again minutes later.
 
-The result: **USB lockups, LCD flicker, blank screens, and spontaneous reversion to defaults.** The device needs to be power-cycled to recover, and even then it may break again within minutes.
+Three further things bite even a single-process design:
 
-Additional issues:
-- No **udev rules** to prevent USB autosuspend (the device drops off the bus)
-- No **kernel module blacklist** (`nzxt_kraken3` hwmon driver fights liquidctl for the HID interface)
-- No **watchdog or recovery** when things go wrong
+- Without **udev rules**, USB autosuspend drops the device off the bus.
+- Without **blacklisting `nzxt_kraken3`**, the in-kernel hwmon driver fights
+  liquidctl for the HID interface.
+- Without **recovery**, one transient USB error ends the daemon and the panel
+  quietly falls back to the stock screen until you notice.
+
+This project's answer is one process that owns the device, and a frame path
+cheap enough to stay ahead of the firmware's revert timer.
 
 ## The Solution
 
@@ -81,9 +125,29 @@ fan write can never delay the LCD keepalive that keeps the stock screen away.
 
 These are already present on most systems with liquidctl installed:
 
+- Linux with systemd
 - Python 3.10+
 - [liquidctl](https://github.com/liquidctl/liquidctl) (`apt install liquidctl` or `pip install liquidctl`)
 - [Pillow](https://python-pillow.org/) (`apt install python3-pil` or `pip install Pillow`)
+
+Two compatibility gates worth checking before you install:
+
+- **CPU sensor.** The fan curve reads the **`k10temp`** hwmon driver, which is
+  AMD Ryzen. On Intel, change `read_cpu_temp()` in `keeper.py` to match
+  `"coretemp"`. One line.
+- **Panel size.** `LCD_SIZE` must match your model — see
+  [Supported Devices](#supported-devices). It is 640 for the 2023 Elite.
+
+### Running the tests
+
+`test_keeper.py` exercises the whole LCD path against a fake device that models
+the firmware's bucket allocation and its unsolicited status reports, so it runs
+anywhere and never touches hardware:
+
+```bash
+sudo apt install python3-pytest      # or: pip install pytest
+python3 -m pytest test_keeper.py -q
+```
 
 ### Install
 

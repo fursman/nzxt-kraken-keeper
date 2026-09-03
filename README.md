@@ -36,31 +36,42 @@ One daemon. One process. One USB connection. Everything serialized.
 ```
 nzxt-kraken-keeper
     keeper.py                     Main daemon
+    PROTOCOL.md                   Reverse-engineered LCD protocol notes
     install.sh                    One-command installer
     uninstall.sh                  Clean removal
     99-nzxt-kraken.rules          udev rules
     nzxt-kraken-keeper.service    systemd unit
 ```
 
-### What it does every 3 seconds:
+### What it does
 
-1. Reads CPU temperature from `k10temp` hwmon (no USB needed)
-2. Computes fan duty from a configurable curve
-3. Applies fan + pump speed via the liquidctl Python API
-4. Renders a gauge image with Pillow and uploads it to the LCD
-5. Pets the systemd watchdog to prove it's alive
+The loop ticks once a second, and each job runs on its own period, so a slow
+fan write can never delay the LCD keepalive that keeps the stock screen away.
 
-### What makes it reliable:
+| Every | Job |
+| --- | --- |
+| 1s | Read CPU temp from `k10temp`; re-assert the LCD buffer (keepalive) |
+| on change | Re-render and push a new frame when the reading moves &ge;1°C |
+| 3s | Apply the fan duty from the curve |
+| 6s | Push a frame regardless, so a missed keepalive can never lapse |
+| 30s | Read device status (liquid temp, pump/fan RPM) |
 
+### What makes it reliable
+
+- **Double-buffered LCD** -- frames are written to the off-screen buffer and
+  flipped in one atomic command, so the panel never displays a buffer that is
+  being written to. A failed transfer is invisible instead of a flash of garbage.
+- **Direct protocol on the hot path** -- 3 USB round trips per frame instead of
+  liquidctl `set_screen()`'s ~24 (see [PROTOCOL.md](PROTOCOL.md))
+- **Lightweight keepalive** -- one 64-byte command holds the firmware's ~10s
+  revert timer off, instead of re-uploading 1.6 MB
+- **In-memory frame encoding** -- nothing touches the filesystem; encoding is
+  ~80x faster than the byte-at-a-time path and cached while the reading is flat
 - **All device ops serialized** in a single thread -- no concurrent USB access
-- **liquidctl Python API** -- direct `import`, no subprocess overhead
-- **Retry with backoff** on every device operation (3 attempts, exponential)
-- **Automatic re-initialization** when health checks fail (every 30s)
-- **USB device reset** as last resort via `USBDEVFS_RESET` ioctl
-- **systemd watchdog** (`WatchdogSec=120`) -- systemd restarts the daemon if it hangs
-- **Stale report flushing** before LCD uploads (critical workaround for the "broken" device)
-- **Continuous LCD re-upload** to prevent the firmware's ~10s revert-to-default timer
-- **Graceful degradation** -- fan control continues even if LCD fails, and vice versa
+- **Stale report flushing** before every command that reads a reply
+- **Automatic recovery** -- re-init, then `USBDEVFS_RESET`, then exit for systemd
+- **systemd watchdog** -- systemd restarts the daemon if it hangs
+- **Graceful degradation** -- fan control continues if the LCD is unavailable
 
 ---
 
@@ -101,11 +112,16 @@ journalctl -u nzxt-kraken-keeper -f
 
 You should see output like:
 ```
-14:31:31 INFO    LCD gauge uploaded
-14:31:31 INFO    CPU 57.5°C  fan 43%
-14:31:35 INFO    LCD gauge uploaded
-14:31:35 INFO    CPU 57.2°C  fan 43%
+14:31:30 INFO    connected: NZXT Kraken 2023 Elite (broken)
+14:31:30 INFO    initialized: Firmware version 2.1.0, LCD Brightness 80%, ...
+14:31:30 INFO    LCD: brightness 80%, orientation 0°
+14:31:31 INFO    LCD double buffer ready (2 x 1601 KiB)
+14:31:31 INFO    daemon ready
+14:32:01 INFO    CPU 57.5°C  fan 43%  |  liquid 31.2°C  pump 1810 rpm  fan 804 rpm
 ```
+
+Steady-state logging is one line every 30 seconds — frames and keepalives are
+silent unless something refuses. `systemctl status` shows the live reading.
 
 ### Uninstall
 
@@ -141,7 +157,7 @@ PUMP_DUTY     = 100   # Pump is always at this duty (%)
 
 ## LCD Gauge
 
-The daemon renders a **640x640 circular dial** using Pillow and uploads it to the Kraken's LCD every 3 seconds:
+The daemon renders a **640x640 circular dial** using Pillow:
 
 - Dark theme with blue arc that fills proportionally to temperature
 - Tick marks every 10°C with labels
@@ -149,7 +165,14 @@ The daemon renders a **640x640 circular dial** using Pillow and uploads it to th
 - Large digital readout with degree symbol
 - "celsius" and "CPU" labels
 
-The image is only **re-rendered** when the temperature changes by &ge;1°C (to save CPU), but it is **re-uploaded** every cycle because the Kraken 2023 Elite firmware reverts to its default liquid-temperature display after approximately 10 seconds of inactivity.
+Preview it without touching the hardware:
+
+```bash
+python3 keeper.py --preview gauge.png --temp 47
+```
+
+The frame is re-rendered only when the reading moves by &ge;1°C, and the encoded
+buffer is cached in between, so a flat temperature costs nothing but a keepalive.
 
 ---
 
@@ -161,7 +184,8 @@ The daemon has a multi-stage recovery system:
 Normal operation
         |
         v
-Health check fails (every 30s)
+Three consecutive cycles throw
+  (a refused command, a failed transfer, a USB timeout)
         |
         v
 Re-initialize device (up to 3 attempts with backoff)
@@ -178,16 +202,31 @@ Exit with error code -- systemd restarts the service
         (up to 10 restarts per 5 minutes before giving up)
 ```
 
+A single hiccup is not a fault: the counter resets on any clean cycle, so
+recovery needs three in a row. The panel does revert to the stock screen while
+recovery runs, since the connection is torn down — the first cycle afterwards
+pushes a fresh frame.
+
 ---
 
 ## Supported Devices
 
-| Device | USB ID | Status |
-|--------|--------|--------|
-| NZXT Kraken 2023 Elite | `1e71:300c` | Tested, working |
-| NZXT Kraken 2023 Elite (other variants) | `1e71:300e` | Should work (same driver) |
+| Device | USB ID | Panel | Status |
+|--------|--------|-------|--------|
+| NZXT Kraken 2023 Elite | `1e71:300c` | 640x640 | Tested, working |
+| NZXT Kraken 2024 Elite RGB | `1e71:3012` | 640x640 | Untested, same geometry |
+| NZXT Kraken 2023 | `1e71:300e` | 240x240 | Needs `LCD_SIZE = 240` |
+| NZXT Kraken 2024 Plus | `1e71:3014` | 240x240 | Needs `LCD_SIZE = 240` |
+| NZXT Kraken Z53/Z63/Z73 | `1e71:3008` | 320x320 | Needs `LCD_SIZE = 320` |
 
-Other Kraken Z/X models using the `KrakenZ3` driver in liquidctl may also work but are untested. PRs welcome.
+`LCD_SIZE` in `keeper.py` must match the panel, since the frame is uploaded as
+raw uncompressed pixels and its size determines the bucket allocation. The
+gauge geometry constants below it are tuned for 640x640 and would need scaling
+for the smaller panels.
+
+Note that on `300e` with firmware 2.x, liquidctl uses a different upload path
+(RGB565 pixels through a framebuffer command rather than buckets), so that
+model likely needs more than a size change. PRs welcome.
 
 ### CPU Temperature Source
 
@@ -197,12 +236,34 @@ The daemon reads from the **`k10temp`** hwmon driver (AMD Ryzen). For Intel CPUs
 
 ## Troubleshooting
 
-### LCD shows default liquid temperature
+### LCD shows the default liquid temperature
 
-The Kraken 2023 Elite firmware reverts the LCD after ~10 seconds. If you see this, the daemon's LCD upload is failing. Check:
+The firmware reverts the panel about ten seconds after the last display
+command, so seeing the stock screen means the keepalive is not landing:
 
 ```bash
-journalctl -u nzxt-kraken-keeper --since '1 min ago' | grep -i lcd
+journalctl -u nzxt-kraken-keeper --since '1 min ago' | grep -iE 'lcd|bucket|cycle failed'
+```
+
+If the keepalive is being refused but full frames still work, shorten
+`LCD_REFRESH_INTERVAL` in `keeper.py` — at 6s it already re-pushes a frame well
+inside the revert window, so the display stays up either way.
+
+### LCD flickers or briefly shows garbage
+
+This should not happen — frames go to the off-screen buffer and are flipped
+atomically. If it does, the double buffer is probably not being set up; look
+for `LCD double buffer ready` at startup. Without it, `lcd_ready` stays false
+and nothing is drawn at all.
+
+### Watching the protocol
+
+`--verbose` logs every USB exchange, which is the fastest way to see which
+command is being refused:
+
+```bash
+sudo systemctl stop nzxt-kraken-keeper
+sudo python3 /opt/nzxt-kraken-keeper/keeper.py --verbose
 ```
 
 ### "Resource busy" errors
@@ -245,9 +306,41 @@ The Kraken 2023 Elite's firmware fan profiles are based on **liquid temperature*
 
 The `nzxt_kraken3` kernel module provides hwmon integration but competes with liquidctl for exclusive access to the HID interface. Since liquidctl provides strictly more functionality (fan control + LCD + initialization), we blacklist the kernel driver.
 
-### Why re-upload every 3 seconds?
+### Why not liquidctl's `set_screen()`?
 
-The Kraken 2023 Elite firmware (v2.1.0) has an undocumented behavior where it reverts the LCD to its built-in liquid-temperature display after approximately 10 seconds without a new `set_screen` command. Re-uploading every 3 seconds keeps the custom gauge persistent. The image is cached in memory and only re-rendered when the temperature actually changes.
+Because it is built for one-shot CLI use, and a daemon calls it thousands of
+times a day. Every call re-queries all sixteen firmware image buckets, picks a
+free one, deletes it, re-allocates it, uploads 1.6 MB of raw pixels and then
+switches the display to it — about 24 USB round trips, plus reading and
+decoding the image back off disk.
+
+Two things follow from that, and both are visible:
+
+- It takes roughly 400 ms, which races the firmware's ~10s revert timer
+  whenever a retry pushes a cycle long.
+- It picks a *different* bucket each time and switches to it, so the panel is
+  pointed at memory that is actively being written. That is the flicker.
+
+`keeper.py` allocates two buckets once at startup and alternates between them:
+the frame is written to whichever one is off screen, then a single command
+flips the display to it. The panel is never pointed at a buffer being written,
+and a failed transfer leaves the visible frame untouched.
+
+Between frames, one 64-byte command re-selects the bucket already on screen.
+That resets the firmware's revert timer, is visually a no-op, and costs one
+round trip instead of 1.6 MB.
+
+The protocol is documented in [PROTOCOL.md](PROTOCOL.md).
+
+### Measured effect
+
+| | liquidctl `set_screen()` | `keeper.py` |
+| --- | --- | --- |
+| USB round trips per frame | ~24 | 3 |
+| USB round trips per keepalive | ~24 (full re-upload) | 1 |
+| Pixel encoding | ~109 ms | ~1.3 ms (0 ms cached) |
+| Filesystem I/O per frame | PNG write + read | none |
+| Panel during upload | being overwritten | previous frame |
 
 ---
 

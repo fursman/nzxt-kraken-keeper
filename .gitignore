@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+# Scratch renders from `keeper.py --preview`
+/gauge.png
+/preview*.png
+# Frame scratch file written by pre-0.2 versions
+.gauge.png

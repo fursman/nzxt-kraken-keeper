@@ -51,6 +51,8 @@ echo "--- Installing daemon to ${INSTALL_DIR} ---"
 mkdir -p "${INSTALL_DIR}"
 cp "${SCRIPT_DIR}/keeper.py" "${INSTALL_DIR}/"
 chmod 755 "${INSTALL_DIR}/keeper.py"
+# Frames are encoded in memory now; drop the scratch file older versions left.
+rm -f "${INSTALL_DIR}/.gauge.png"
 
 # 5. Install and enable systemd service
 echo "--- Installing systemd service ---"

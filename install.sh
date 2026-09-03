@@ -61,8 +61,13 @@ systemctl daemon-reload
 systemctl enable "${SERVICE_NAME}.service"
 
 # 6. Start the service
+# restart, not start: `start` is a no-op when the unit is already running, so
+# on an upgrade the new keeper.py lands on disk and the OLD process keeps
+# serving from memory. That looks exactly like a successful install -- same
+# active state, no errors, and a log still showing the previous version's
+# messages -- which is how it was first missed.
 echo "--- Starting ${SERVICE_NAME} ---"
-systemctl start "${SERVICE_NAME}.service"
+systemctl restart "${SERVICE_NAME}.service"
 
 echo ""
 echo "=== Installation complete ==="
